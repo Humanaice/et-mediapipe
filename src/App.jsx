@@ -1,10 +1,22 @@
 import "./App.css";
-import FaceDetection from "./components/FaceDetection";
+import { useState } from "react";
+import ExperimentSetup from "./components/ExperimentSetup";
+import ExperimentRunner from "./components/ExperimentRunner";
 
 function App() {
+  const [config, setConfig] = useState(null);
+
   return (
     <>
-      <FaceDetection />
+      {!config ? (
+        <ExperimentSetup onStart={(c) => setConfig(c)} />
+      ) : (
+        <ExperimentRunner
+          fileData={config.fileData}
+          duration={config.duration}
+          onBack={() => setConfig(null)}
+        />
+      )}
     </>
   );
 }
