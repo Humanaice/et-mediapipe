@@ -17,15 +17,24 @@ export function exportTestsToCSV(samples) {
     "Imagen Sorteada",
   ];
 
+  const safeSamples = Array.isArray(samples) ? samples : [];
   const now = new Date();
   const dateStr = now.toISOString().replace("T", " ").split(".")[0];
-  const eixoX = samples.map((s) => s.x.toFixed(3)).join(";");
-  const eixoY = samples.map((s) => s.y.toFixed(3)).join(";");
-  const altura = samples
+  const eixoX = safeSamples.map((s) => Number(s.x || 0).toFixed(6)).join(";");
+  const eixoY = safeSamples.map((s) => Number(s.y || 0).toFixed(6)).join(";");
+  const altura = safeSamples
     .map((s) => s.screenHeight || window.innerHeight)
     .join(";");
-  const largura = samples
+  const largura = safeSamples
     .map((s) => s.screenWidth || window.innerWidth)
+    .join(";");
+  const tempoSegundos = safeSamples
+    .map((s, i) => {
+      if (typeof s.timeSec === "number" && Number.isFinite(s.timeSec)) {
+        return s.timeSec.toFixed(6);
+      }
+      return (i / 60).toFixed(6);
+    })
     .join(";");
 
   const row = [
@@ -36,12 +45,12 @@ export function exportTestsToCSV(samples) {
     1,
     "",
     1,
-    samples.map((s) => s.timestamp).join(";"),
+    tempoSegundos,
     eixoX,
     eixoY,
     altura,
     largura,
-    samples[0] && samples[0].imageName ? samples[0].imageName : "",
+    safeSamples[0] && safeSamples[0].imageName ? safeSamples[0].imageName : "",
   ];
 
   const csv =

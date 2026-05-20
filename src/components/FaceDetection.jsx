@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   FaceLandmarker,
   FilesetResolver,
@@ -16,6 +16,9 @@ const CALIBRATION_POINTS = [
   { x: 0.5, y: 0.9 },
   { x: 0.9, y: 0.9 },
 ];
+
+const TARGET_SAMPLE_HZ = 60;
+const TARGET_SAMPLE_DT = 1 / TARGET_SAMPLE_HZ;
 
 const clamp = (val, min, max) => Math.max(min, Math.min(max, val));
 
@@ -170,6 +173,11 @@ export default function FaceDetection({
     y: window.innerHeight / 2,
   });
   const experimentSamples = useRef([]);
+  const sampleAccumulatorRef = useRef(0);
+  const sampleFrameRef = useRef(0);
+  const lastLoopTimeRef = useRef(null);
+  const latestPredictionRef = useRef(null);
+  const lastVideoTimeRef = useRef(-1);
 
   // ====== PROTEÇÃO CONTRA STALE CLOSURE ======
   // Guardamos as propriedades vitais em uma Ref para que o requestAnimationFrame possa acessá-las atualizadas
@@ -187,6 +195,14 @@ export default function FaceDetection({
       backgroundMedia,
     };
   }, [recording, experimentMode, onSample, backgroundMedia]);
+
+  useEffect(() => {
+    if (recording) {
+      sampleAccumulatorRef.current = 0;
+      sampleFrameRef.current = 0;
+      lastLoopTimeRef.current = null;
+    }
+  }, [recording]);
   // ==========================================
 
   useEffect(() => {
@@ -265,7 +281,7 @@ export default function FaceDetection({
     }
   }
 
-  const startCamera = async () => {
+  const startCamera = useCallback(async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: 640, height: 480 },
@@ -276,18 +292,20 @@ export default function FaceDetection({
       setCameraError(null);
       setCalibrationMode(true);
       setCalibrationStep(0);
-      requestRef.current = requestAnimationFrame(predictLoop);
     } catch (err) {
       console.error("Camera error:", err);
       setCameraError(err.message || "Falha ao acessar a câmera");
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (backgroundMedia && !cameraStarted) {
-      startCamera();
+      const timeoutId = window.setTimeout(() => {
+        startCamera();
+      }, 0);
+      return () => window.clearTimeout(timeoutId);
     }
-  }, [backgroundMedia, cameraStarted]);
+  }, [backgroundMedia, cameraStarted, startCamera]);
 
   const getEyeData = (landmarks) => {
     const rOuter = landmarks[33],
@@ -310,16 +328,30 @@ export default function FaceDetection({
       y: (lOuter.y + lInner.y) / 2,
     };
 
-    const rWidth = Math.hypot(rOuter.x - rInner.x, rOuter.y - rInner.y);
-    const lWidth = Math.hypot(lOuter.x - lInner.x, lOuter.y - lInner.y);
+    const rWidth = Math.max(
+      1e-6,
+      Math.hypot(rOuter.x - rInner.x, rOuter.y - rInner.y),
+    );
+    const lWidth = Math.max(
+      1e-6,
+      Math.hypot(lOuter.x - lInner.x, lOuter.y - lInner.y),
+    );
+    const rHeight = Math.max(
+      1e-6,
+      Math.hypot(rTop.x - rBottom.x, rTop.y - rBottom.y),
+    );
+    const lHeight = Math.max(
+      1e-6,
+      Math.hypot(lTop.x - lBottom.x, lTop.y - lBottom.y),
+    );
 
-    const rEAR = Math.hypot(rTop.x - rBottom.x, rTop.y - rBottom.y) / rWidth;
-    const lEAR = Math.hypot(lTop.x - lBottom.x, lTop.y - lBottom.y) / lWidth;
+    const rEAR = rHeight / rWidth;
+    const lEAR = lHeight / lWidth;
 
     const rX = (rIris.x - rCenter.x) / rWidth;
-    const rY = (rIris.y - rCenter.y) / rWidth;
+    const rY = (rIris.y - rCenter.y) / rHeight;
     const lX = (lIris.x - lCenter.x) / lWidth;
-    const lY = (lIris.y - lCenter.y) / lWidth;
+    const lY = (lIris.y - lCenter.y) / lHeight;
 
     const avgX = (rX + lX) / 2;
     const avgY = (rY + lY) / 2;
@@ -354,153 +386,199 @@ export default function FaceDetection({
     ];
   };
 
-  let lastVideoTime = -1;
-  const predictLoop = async () => {
-    const video = videoRef.current;
-    if (!video || video.readyState < 2) {
-      requestRef.current = requestAnimationFrame(predictLoop);
-      return;
-    }
+  useEffect(() => {
+    if (!cameraStarted) return;
 
-    if (video.currentTime !== lastVideoTime) {
-      lastVideoTime = video.currentTime;
-      const results = faceLandmarkerRef.current.detectForVideo(
-        video,
-        performance.now(),
-      );
+    let cancelled = false;
 
-      const ctx = canvasRef.current.getContext("2d");
-      canvasRef.current.width = video.videoWidth;
-      canvasRef.current.height = video.videoHeight;
-      ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    const predictLoop = async () => {
+      const nowSec = performance.now() / 1000;
+      if (lastLoopTimeRef.current == null) lastLoopTimeRef.current = nowSec;
+      const loopDt = nowSec - lastLoopTimeRef.current;
+      lastLoopTimeRef.current = nowSec;
 
-      if (results.faceLandmarks && results.faceLandmarks.length > 0) {
-        const landmarks = results.faceLandmarks[0];
-
-        const faceWidth = Math.abs(landmarks[234].x - landmarks[454].x);
-
-        // Pega as propriedades atuais do ciclo de vida
-        const currentProps = latestProps.current;
-        const nose = landmarks[1];
-        const isCenteredX = nose.x > 0.35 && nose.x < 0.65;
-        const isCenteredY = nose.y > 0.35 && nose.y < 0.75;
-        const isRightDistance = faceWidth > 0.25 && faceWidth < 0.55;
-
-        // Se estivermos rodando o experimento, relaxamos a validação para capturar o máximo de dados
-        const isHeadValid = currentProps.experimentMode
-          ? faceWidth > 0.15 && faceWidth < 0.8
-          : isCenteredX && isCenteredY && isRightDistance;
-
-        if (guideRef.current && warningRef.current) {
-          if (!isHeadValid) {
-            guideRef.current.style.borderColor = "red";
-            warningRef.current.style.opacity = "1";
-          } else {
-            guideRef.current.style.borderColor = "rgba(0, 255, 0, 0.6)";
-            warningRef.current.style.opacity = "0";
-          }
+      const video = videoRef.current;
+      if (!video || video.readyState < 2) {
+        if (!cancelled) {
+          requestRef.current = requestAnimationFrame(predictLoop);
         }
+        return;
+      }
 
-        const utils = new DrawingUtils(ctx);
-        utils.drawConnectors(
-          landmarks,
-          FaceLandmarker.FACE_LANDMARKS_RIGHT_IRIS,
-          { color: "#00FF00" },
-        );
-        utils.drawConnectors(
-          landmarks,
-          FaceLandmarker.FACE_LANDMARKS_LEFT_IRIS,
-          { color: "#00FF00" },
+      if (video.currentTime !== lastVideoTimeRef.current) {
+        lastVideoTimeRef.current = video.currentTime;
+        const results = faceLandmarkerRef.current.detectForVideo(
+          video,
+          performance.now(),
         );
 
-        if (isHeadValid) {
-          const features = getEyeData(landmarks);
+        const ctx = canvasRef.current.getContext("2d");
+        canvasRef.current.width = video.videoWidth;
+        canvasRef.current.height = video.videoHeight;
+        ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
 
-          frameBuffer.current.push(features);
-          if (frameBuffer.current.length > 30) frameBuffer.current.shift();
+        if (results.faceLandmarks && results.faceLandmarks.length > 0) {
+          const landmarks = results.faceLandmarks[0];
 
-          const faceScore = Math.max(
-            0,
-            Math.min(1, (faceWidth - 0.25) / (0.55 - 0.25)),
-          );
-          const mediapipeConf =
-            (isHeadValid ? 0.75 : 0.4) * 0.6 + faceScore * 0.4;
+          const faceWidth = Math.abs(landmarks[234].x - landmarks[454].x);
 
-          let tfFeatures = null;
-          const isCornerPoint =
-            calibrationMode &&
-            (currentPoint.x < 0.2 || currentPoint.x > 0.8) &&
-            (currentPoint.y < 0.2 || currentPoint.y > 0.8);
+          const currentProps = latestProps.current;
+          const nose = landmarks[1];
+          const isCenteredX = nose.x > 0.35 && nose.x < 0.65;
+          const isCenteredY = nose.y > 0.35 && nose.y < 0.75;
+          const isRightDistance = faceWidth > 0.25 && faceWidth < 0.55;
 
-          const useTF =
-            !currentProps.experimentMode &&
-            (mediapipeConf < 0.7 || isCornerPoint);
-          if (useTF) {
-            tfFeatures = await detectWithTFJS(video);
+          const isHeadValid = currentProps.experimentMode
+            ? faceWidth > 0.15 && faceWidth < 0.8
+            : isCenteredX && isCenteredY && isRightDistance;
+
+          if (guideRef.current && warningRef.current) {
+            if (!isHeadValid) {
+              guideRef.current.style.borderColor = "red";
+              warningRef.current.style.opacity = "1";
+            } else {
+              guideRef.current.style.borderColor = "rgba(0, 255, 0, 0.6)";
+              warningRef.current.style.opacity = "0";
+            }
           }
 
-          if (!calibrationMode && modelX.current && modelY.current) {
-            let predXm = dot(modelX.current, features);
-            let predYm = dot(modelY.current, features);
+          const utils = new DrawingUtils(ctx);
+          utils.drawConnectors(
+            landmarks,
+            FaceLandmarker.FACE_LANDMARKS_RIGHT_IRIS,
+            { color: "#00FF00" },
+          );
+          utils.drawConnectors(
+            landmarks,
+            FaceLandmarker.FACE_LANDMARKS_LEFT_IRIS,
+            { color: "#00FF00" },
+          );
 
-            let finalPredX = predXm;
-            let finalPredY = predYm;
+          if (isHeadValid) {
+            const features = getEyeData(landmarks);
 
-            if (tfFeatures) {
-              const predXt = dot(modelX.current, tfFeatures);
-              const predYt = dot(modelY.current, tfFeatures);
-              const tfConf = 0.8;
-              const wM = mediapipeConf;
-              const wT = tfConf;
-              finalPredX = (wM * predXm + wT * predXt) / (wM + wT);
-              finalPredY = (wM * predYm + wT * predYt) / (wM + wT);
-            }
+            frameBuffer.current.push(features);
+            if (frameBuffer.current.length > 30) frameBuffer.current.shift();
 
-            const targetX = clamp(
-              finalPredX * window.innerWidth,
+            const faceScore = Math.max(
               0,
-              window.innerWidth,
+              Math.min(1, (faceWidth - 0.25) / (0.55 - 0.25)),
             );
-            const targetY = clamp(
-              finalPredY * window.innerHeight,
-              0,
-              window.innerHeight,
-            );
+            const mediapipeConf =
+              (isHeadValid ? 0.75 : 0.4) * 0.6 + faceScore * 0.4;
 
-            const alpha = 0.18;
-            cursor.current.x = alpha * targetX + (1 - alpha) * cursor.current.x;
-            cursor.current.y = alpha * targetY + (1 - alpha) * cursor.current.y;
-
-            // === EMISSÃO DA AMOSTRA CORRIGIDA ===
-            const sample = {
-              timestamp: Date.now(),
-              x: finalPredX,
-              y: finalPredY,
-              screenWidth: window.innerWidth,
-              screenHeight: window.innerHeight,
-              imageName: currentProps.backgroundMedia ? "user_media" : "",
+            let tfFeatures = null;
+            const point = CALIBRATION_POINTS[calibrationStep] || {
+              x: 0.5,
+              y: 0.5,
             };
+            const isCornerPoint =
+              calibrationMode &&
+              (point.x < 0.2 || point.x > 0.8) &&
+              (point.y < 0.2 || point.y > 0.8);
 
-            // Avaliando as propriedades ATUAIS, não as do primeiro render
-            if (currentProps.experimentMode || currentProps.recording) {
-              experimentSamples.current.push(sample);
-              try {
-                currentProps.onSample(sample);
-              } catch (e) {
-                console.error("onSample error:", e);
-              }
+            const useTF =
+              !currentProps.experimentMode &&
+              (mediapipeConf < 0.7 || isCornerPoint);
+            if (useTF) {
+              tfFeatures = await detectWithTFJS(video);
             }
 
-            if (dotRef.current && !hideUIDuringExperiment) {
-              dotRef.current.style.transform = `translate(${cursor.current.x}px, ${cursor.current.y}px)`;
-              dotRef.current.style.opacity = 1;
+            if (!calibrationMode && modelX.current && modelY.current) {
+              let predXm = dot(modelX.current, features);
+              let predYm = dot(modelY.current, features);
+
+              let finalPredX = predXm;
+              let finalPredY = predYm;
+
+              if (tfFeatures) {
+                const predXt = dot(modelX.current, tfFeatures);
+                const predYt = dot(modelY.current, tfFeatures);
+                const tfConf = 0.8;
+                const wM = mediapipeConf;
+                const wT = tfConf;
+                finalPredX = (wM * predXm + wT * predXt) / (wM + wT);
+                finalPredY = (wM * predYm + wT * predYt) / (wM + wT);
+              }
+
+              finalPredX = clamp(finalPredX, 0, 1);
+              finalPredY = clamp(finalPredY, 0, 1);
+
+              latestPredictionRef.current = {
+                x: finalPredX,
+                y: finalPredY,
+                screenWidth: window.innerWidth,
+                screenHeight: window.innerHeight,
+                imageName: currentProps.backgroundMedia ? "user_media" : "",
+              };
+
+              const targetX = clamp(
+                finalPredX * window.innerWidth,
+                0,
+                window.innerWidth,
+              );
+              const targetY = clamp(
+                finalPredY * window.innerHeight,
+                0,
+                window.innerHeight,
+              );
+
+              const alpha = 0.18;
+              cursor.current.x =
+                alpha * targetX + (1 - alpha) * cursor.current.x;
+              cursor.current.y =
+                alpha * targetY + (1 - alpha) * cursor.current.y;
+
+              if (dotRef.current && !hideUIDuringExperiment) {
+                dotRef.current.style.transform = `translate(${cursor.current.x}px, ${cursor.current.y}px)`;
+                dotRef.current.style.opacity = 1;
+              }
             }
           }
         }
       }
-    }
+
+      const currentProps = latestProps.current;
+      if (
+        currentProps.recording &&
+        latestPredictionRef.current &&
+        Number.isFinite(loopDt) &&
+        loopDt >= 0
+      ) {
+        sampleAccumulatorRef.current += loopDt;
+        while (sampleAccumulatorRef.current >= TARGET_SAMPLE_DT) {
+          sampleAccumulatorRef.current -= TARGET_SAMPLE_DT;
+          const frameIndex = sampleFrameRef.current;
+          sampleFrameRef.current += 1;
+
+          const sample = {
+            frameIndex,
+            timeSec: frameIndex / TARGET_SAMPLE_HZ,
+            timestamp: Date.now(),
+            ...latestPredictionRef.current,
+          };
+
+          experimentSamples.current.push(sample);
+          try {
+            currentProps.onSample(sample);
+          } catch (e) {
+            console.error("onSample error:", e);
+          }
+        }
+      }
+
+      if (!cancelled) {
+        requestRef.current = requestAnimationFrame(predictLoop);
+      }
+    };
+
     requestRef.current = requestAnimationFrame(predictLoop);
-  };
+
+    return () => {
+      cancelled = true;
+      if (requestRef.current) cancelAnimationFrame(requestRef.current);
+    };
+  }, [cameraStarted, calibrationMode, calibrationStep, hideUIDuringExperiment]);
 
   const handleCalibrationClick = () => {
     if (frameBuffer.current.length === 0) {
@@ -549,7 +627,9 @@ export default function FaceDetection({
       if (dotRef.current) dotRef.current.style.opacity = 0;
       try {
         onCalibrationComplete();
-      } catch (e) {}
+      } catch (err) {
+        console.warn("onCalibrationComplete error:", err);
+      }
     } else {
       setCalibrationStep((prev) => prev + 1);
     }
